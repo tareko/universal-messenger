@@ -937,13 +937,20 @@ export function addReaction(ev: {
   fromSender?: string;
   ts: number;
 }): void {
-  getDb()
-    .prepare(
-      `INSERT INTO reactions(id, message_id, chat_id, emoji, from_sender, ts)
-       VALUES(?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET message_id = excluded.message_id, emoji = excluded.emoji`
-    )
-    .run(ev.id, ev.messageId, ev.chatId, ev.emoji, ev.fromSender ?? null, ev.ts);
+  // One row per (message, reactor): a reactor's new emoji replaces their old
+  // one, and the own-react + provider-echo paths (which build different ids
+  // for the same person) can no longer leave a duplicate that double-counts.
+  // Mattermost allows several reactions per user — keyed by (reactor, emoji).
+  const multi = ev.chatId.startsWith('mattermost:');
+  const db = getDb();
+  db.prepare(
+    `DELETE FROM reactions WHERE message_id = ? AND from_sender IS ?${multi ? ' AND emoji = ?' : ''}`
+  ).run(...(multi ? [ev.messageId, ev.fromSender ?? null, ev.emoji] : [ev.messageId, ev.fromSender ?? null]));
+  db.prepare(
+    `INSERT INTO reactions(id, message_id, chat_id, emoji, from_sender, ts)
+     VALUES(?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET message_id = excluded.message_id, emoji = excluded.emoji`
+  ).run(ev.id, ev.messageId, ev.chatId, ev.emoji, ev.fromSender ?? null, ev.ts);
 }
 
 export function getReactionsForMessage(id: string): ReactionRef[] {
