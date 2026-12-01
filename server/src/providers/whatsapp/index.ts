@@ -78,6 +78,15 @@ export type WaState = 'idle' | 'connecting' | 'qr' | 'open' | 'close';
 /** Recovery sweep backoff (ms): 90s → 3m → 10m → 30m (cap). */
 const RECOVERY_BACKOFF = [90_000, 180_000, 600_000, 1_800_000];
 
+/** fetchLatestBaileysVersion() is a STALE ORACLE — it has repeatedly reported
+ *  an outdated WA web version as "latest" for days while WhatsApp 405'd it
+ *  (Baileys #2912). When a version is rejected we walk this curated ladder of
+ *  known-accepted versions, newest first, instead of re-trusting the fetch. */
+const KNOWN_GOOD_VERSIONS: [number, number, number][] = [
+  [2, 3000, 1054953954],
+  [2, 3000, 1043857760],
+];
+
 export class WhatsAppProvider implements Provider {
   id = 'whatsapp';
   capabilities = {
@@ -221,6 +230,23 @@ export class WhatsAppProvider implements Provider {
           version = fetched;
           setKv('whatsapp:wa_version', fetched.join('.'));
           setKv('whatsapp:wa_version_ts', String(Date.now()));
+        } else if (this.versionRejected) {
+          // Rejected version + a fetch that didn't move forward: the oracle is
+          // stale. Pick the newest known-good version newer than the rejected
+          // one; fall back to the newest known-good overall.
+          const rejected = cached ?? [0, 0, 0];
+          version =
+            KNOWN_GOOD_VERSIONS.find((v) => cmp(v, rejected) > 0) ??
+            KNOWN_GOOD_VERSIONS[0] ??
+            cached ??
+            undefined;
+          if (version) {
+            console.log(
+              `[whatsapp] version ${rejected.join('.')} rejected and fetch is stale (${fetched?.join('.') ?? 'none'}) — using known-good ${version.join('.')}`
+            );
+            setKv('whatsapp:wa_version', version.join('.'));
+            setKv('whatsapp:wa_version_ts', String(Date.now()));
+          }
         } else if (cached) {
           version = cached; // fetch went backwards — keep what we had
         }
