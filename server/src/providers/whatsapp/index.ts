@@ -483,6 +483,21 @@ export class WhatsAppProvider implements Provider {
     if (u.connection === 'close') {
       this.sock = null;
       this.qr = null;
+      // 515 = "restart required": after a QR scan WhatsApp registers the new
+      // device and tells the client to reconnect with the fresh credentials.
+      // Baileys leaves this to the app — treat it as success, reconnect now.
+      if (code === DisconnectReason.restartRequired) {
+        console.log('[whatsapp] restart required (515) — reconnecting with new registration');
+        this.state = 'connecting';
+        this.wasPaired = true;
+        this.pairingError = null;
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          void this.connect();
+        }, 1500);
+        broadcast({ type: 'accounts', data: listAccounts() });
+        return;
+      }
       if (code === DisconnectReason.loggedOut) {
         this.state = 'idle';
         if (this.accountId) setAccountStatus(this.accountId, 'disconnected');
