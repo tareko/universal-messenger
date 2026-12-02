@@ -170,7 +170,7 @@ const displayRowsFn = (
         rows.push({
           selId: `person:${c.personId}`,
           name: person?.name ?? c.name ?? c.contactRaw ?? '?',
-          subtitle: anyTyping ? 'typing…' : previewText(latest.lastMessage),
+          subtitle: anyTyping ? 'typing…' : chatPreview(latest.type, latest.lastMessage),
           subtitleTyping: anyTyping,
           ts: latest.lastMessage?.ts ?? latest.ts,
           unread: members.reduce((sum, x) => sum + x.unread, 0),
@@ -223,7 +223,7 @@ const displayRowsFn = (
     if (t && t.expiresAt > Date.now()) {
       return { text: c.type === 'group' && t.name ? `${t.name} is typing…` : 'typing…', typing: true };
     }
-    return { text: previewText(c.lastMessage), typing: false };
+    return { text: chatPreview(c.type, c.lastMessage), typing: false };
   }
 
   async function loadOlder() {
@@ -448,6 +448,43 @@ function previewText(
   if (ct.startsWith('audio/')) return '🎧 Audio';
   if (ct) return '📎 File';
   return '';
+}
+
+/** Phone formatting for unnamed group senders (same scheme as the thread). */
+function formatSenderNumber(d: string | null): string {
+  if (!d) return '';
+  const digits = d.replace(/\D/g, '');
+  if (digits.length === 10) return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+  if (digits.length === 11 && digits.startsWith('1'))
+    return `(${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+  return d;
+}
+
+/** Chat-list preview; in groups, WhatsApp-style "Sender: message". */
+function chatPreview(
+  type: string | undefined,
+  m:
+    | {
+        body: string;
+        media?: { contentType: string }[];
+        deleted?: number;
+        outgoing?: number;
+        sender?: string | null;
+        senderName?: string | null;
+        system?: number;
+      }
+    | undefined
+): string {
+  if (!m) return '';
+  if (m.system) return m.body; // "X added Y" already reads as a line
+  const text = previewText(m);
+  if (type !== 'group' && type !== 'channel') return text;
+  if (!text) return text;
+  const who =
+    m.outgoing === 1
+      ? 'You'
+      : m.senderName ?? (m.sender ? formatSenderNumber(m.sender) : '');
+  return who ? `${who}: ${text}` : text;
 }
 
 /** Content comparison for ChatRow memoization (ignores the onClick handler). */
