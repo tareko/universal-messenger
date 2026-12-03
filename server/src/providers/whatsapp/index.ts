@@ -109,6 +109,9 @@ export class WhatsAppProvider implements Provider {
   private rejections405 = 0;
   private stableTimer: NodeJS.Timeout | null = null;
   private connectWatchdog: NodeJS.Timeout | null = null;
+  /** Liveness: time of the last raw WebSocket frame (data OR pong). */
+  private lastFrameAt = Date.now();
+  private livenessTimer: NodeJS.Timeout | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private nextRecoveryAt = 0;
   private recoveryFailures = 0;
@@ -165,6 +168,7 @@ export class WhatsAppProvider implements Provider {
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
     if (this.stableTimer) clearTimeout(this.stableTimer);
     if (this.connectWatchdog) clearTimeout(this.connectWatchdog);
+    if (this.livenessTimer) clearInterval(this.livenessTimer);
     this.sock?.end(undefined);
     this.sock = null;
   }
@@ -289,6 +293,36 @@ export class WhatsAppProvider implements Provider {
 
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (u) => void this.onConnection(u));
+    // Zombie-socket liveness: WhatsApp sometimes leaves a connection 'open'
+    // but silently stops pushing to it (seen after a 503/500 on a status ack:
+    // 55 min of nothing, socket fine, backlog only on reconnect). Baileys'
+    // keepalive gets pongs even in that state, so watch for the rarer case
+    // where ALL frames stop; and separately, if the app has been 'open' with
+    // no message traffic while the machine is awake for a long stretch, recycle.
+    this.lastFrameAt = Date.now();
+    const tapFrames = () => {
+      const ws = (sock as unknown as { ws?: { on?: (e: string, cb: () => void) => void } }).ws;
+      if (ws?.on) ws.on('message', () => { this.lastFrameAt = Date.now(); });
+      else setTimeout(tapFrames, 1000);
+    };
+    tapFrames();
+    if (this.livenessTimer) clearInterval(this.livenessTimer);
+    this.livenessTimer = setInterval(() => {
+      if (this.sock !== sock || this.state !== 'open') return;
+      const idle = Date.now() - this.lastFrameAt;
+      if (idle > 5 * 60_000) {
+        console.warn(`[whatsapp] zombie socket: no frames for ${Math.round(idle / 1000)}s while open — recycling`);
+        this.lastError = 'stale connection recycled (no data for 5 min)';
+        try {
+          sock.end(undefined);
+        } catch {
+          /* already dead */
+        }
+        this.sock = null;
+        this.state = 'close';
+        void this.onConnection({ connection: 'close' });
+      }
+    }, 2 * 60_000);
     sock.ev.on('messages.upsert', ({ messages, type }) => void this.onMessages(messages, type));
     sock.ev.on('messages.update', (updates) => this.onMessageUpdates(updates));
     sock.ev.on('messages.reaction', (items) => void this.onReactions(items));
