@@ -269,8 +269,34 @@ export class WhatsAppProvider implements Provider {
       printQRInTerminal: false,
       browser: ['Universal Messenger', 'Chrome', '1.0'],
       syncFullHistory: false,
+      // Never appear "online" just because the bridge is connected.
+      markOnlineOnConnect: false,
     });
     this.sock = sock;
+    // Baileys bug (#2627/#2789/#2553, unfixed in rc13/rc14): on any PARTIAL
+    // creds.update (routine key churn, fires per message) `update.me` is
+    // absent, so `creds.me?.name !== undefined` is true and Baileys sends a
+    // bare <presence/> — read by WhatsApp as "available". The account then
+    // looks continuously online, and WhatsApp stops pushing notifications to
+    // the phone. Normalise the payload through the public event surface so the
+    // comparison finds no change (survives npm install, unlike patching the
+    // package). Real push-name updates still announce.
+    const evUntyped = sock.ev as unknown as {
+      emit: (event: string, data?: unknown) => boolean;
+    };
+    const passThrough = evUntyped.emit.bind(sock.ev);
+    evUntyped.emit = (event: string, data?: unknown) => {
+      if (
+        event === 'creds.update' &&
+        data &&
+        typeof data === 'object' &&
+        (data as { me?: unknown }).me === undefined &&
+        state.creds.me
+      ) {
+        return passThrough(event, { ...(data as object), me: state.creds.me });
+      }
+      return passThrough(event, data);
+    };
     // Hung-socket watchdog: if WhatsApp blackholes the handshake (accepts the
     // TCP connection, never sends open/close), we'd wait forever with no
     // reconnect scheduled — this actually happened (12.5h of silence).
