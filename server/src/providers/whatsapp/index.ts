@@ -1,4 +1,5 @@
 import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { uptime as osUptime } from 'node:os';
 import { resolve } from 'node:path';
 import makeWASocket, {
   DisconnectReason,
@@ -109,8 +110,12 @@ export class WhatsAppProvider implements Provider {
   private rejections405 = 0;
   private stableTimer: NodeJS.Timeout | null = null;
   private connectWatchdog: NodeJS.Timeout | null = null;
-  /** Liveness: time of the last raw WebSocket frame (data OR pong). */
-  private lastFrameAt = Date.now();
+  /** Liveness: monotonic seconds (os.uptime()) of the last raw WS frame.
+   *  Monotonic time does NOT advance while the machine is suspended, so a
+   *  laptop asleep for hours no longer looks like a dead socket. */
+  private lastFrameMono = osUptime();
+  /** A Baileys socket we asked to end but whose close hasn't landed yet. */
+  private retiringSock: { ws?: unknown } | null = null;
   private livenessTimer: NodeJS.Timeout | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private nextRecoveryAt = 0;
@@ -155,8 +160,16 @@ export class WhatsAppProvider implements Provider {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (this.connectWatchdog) clearTimeout(this.connectWatchdog);
-    this.sock?.end(undefined);
+    const prev = this.sock;
     this.sock = null;
+    if (prev) {
+      this.retiringSock = prev;
+      void Promise.resolve(prev.end(undefined))
+        .catch(() => {})
+        .finally(() => {
+          if (this.retiringSock === prev) this.retiringSock = null;
+        });
+    }
     this.reconnectAttempts = 0;
     this.recoveryFailures = 0;
     this.nextRecoveryAt = Date.now();
@@ -203,6 +216,13 @@ export class WhatsAppProvider implements Provider {
 
   async connect(): Promise<void> {
     if (this.sock) return; // already connecting/connected
+    // Never overlap two sockets on one device id: if a previous Baileys
+    // socket is still winding down, wait for it to finish closing first.
+    // Overlap is what makes WhatsApp flag the device as contested and answer
+    // every later attempt with 440 'conflict/replaced'.
+    if (this.retiringSock) {
+      for (let i = 0; i < 30 && this.retiringSock; i++) await new Promise((r) => setTimeout(r, 200));
+    }
     mkdirSync(sessionDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     // Cache the WA web version — fetching it on every connect adds a web
@@ -325,28 +345,40 @@ export class WhatsAppProvider implements Provider {
     // keepalive gets pongs even in that state, so watch for the rarer case
     // where ALL frames stop; and separately, if the app has been 'open' with
     // no message traffic while the machine is awake for a long stretch, recycle.
-    this.lastFrameAt = Date.now();
+    this.lastFrameMono = osUptime();
     const tapFrames = () => {
       const ws = (sock as unknown as { ws?: { on?: (e: string, cb: () => void) => void } }).ws;
-      if (ws?.on) ws.on('message', () => { this.lastFrameAt = Date.now(); });
+      if (ws?.on) ws.on('message', () => { this.lastFrameMono = osUptime(); });
       else setTimeout(tapFrames, 1000);
     };
     tapFrames();
     if (this.livenessTimer) clearInterval(this.livenessTimer);
     this.livenessTimer = setInterval(() => {
       if (this.sock !== sock || this.state !== 'open') return;
-      const idle = Date.now() - this.lastFrameAt;
+      const idle = (osUptime() - this.lastFrameMono) * 1000;
       if (idle > 5 * 60_000) {
-        console.warn(`[whatsapp] zombie socket: no frames for ${Math.round(idle / 1000)}s while open — recycling`);
+        console.warn(`[whatsapp] zombie socket: no frames for ${Math.round(idle / 1000)}s awake while open — recycling`);
         this.lastError = 'stale connection recycled (no data for 5 min)';
-        try {
-          sock.end(undefined);
-        } catch {
-          /* already dead */
-        }
+        // Retire via Baileys' own end() so the old socket is marked closed and
+        // cannot reconnect underneath us; wait for its close before connecting
+        // again so two sockets never share the device id (that is what makes
+        // WhatsApp flag the device as contested → endless 440 'replaced').
         this.sock = null;
         this.state = 'close';
-        void this.onConnection({ connection: 'close' });
+        this.retiringSock = sock;
+        try {
+          void Promise.resolve(sock.end(undefined))
+            .catch(() => {})
+            .finally(() => {
+              if (this.retiringSock === sock) this.retiringSock = null;
+            });
+        } catch {
+          this.retiringSock = null;
+        }
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          void this.connect();
+        }, 3000);
       }
     }, 2 * 60_000);
     sock.ev.on('messages.upsert', ({ messages, type }) => void this.onMessages(messages, type));
