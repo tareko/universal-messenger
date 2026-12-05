@@ -110,10 +110,12 @@ export class WhatsAppProvider implements Provider {
   private rejections405 = 0;
   private stableTimer: NodeJS.Timeout | null = null;
   private connectWatchdog: NodeJS.Timeout | null = null;
-  /** Liveness: monotonic seconds (os.uptime()) of the last raw WS frame.
-   *  Monotonic time does NOT advance while the machine is suspended, so a
-   *  laptop asleep for hours no longer looks like a dead socket. */
-  private lastFrameMono = osUptime();
+  /** Liveness: monotonic seconds (os.uptime()) of the last DATA event from
+   *  Baileys (messages/receipts/chats/presence). NOT raw frames: a zombie
+   *  socket still receives keepalive pongs, so frame-level liveness cannot
+   *  see it — only the absence of real traffic can. Monotonic time does not
+   *  advance during suspend, so sleep never looks like a dead socket. */
+  private lastDataMono = osUptime();
   /** A Baileys socket we asked to end but whose close hasn't landed yet. */
   private retiringSock: { ws?: unknown } | null = null;
   private livenessTimer: NodeJS.Timeout | null = null;
@@ -345,24 +347,22 @@ export class WhatsAppProvider implements Provider {
     // keepalive gets pongs even in that state, so watch for the rarer case
     // where ALL frames stop; and separately, if the app has been 'open' with
     // no message traffic while the machine is awake for a long stretch, recycle.
-    this.lastFrameMono = osUptime();
-    const tapFrames = () => {
-      const ws = (sock as unknown as { ws?: { on?: (e: string, cb: () => void) => void } }).ws;
-      if (ws?.on) ws.on('message', () => { this.lastFrameMono = osUptime(); });
-      else setTimeout(tapFrames, 1000);
+    this.lastDataMono = osUptime();
+    const markData = () => {
+      this.lastDataMono = osUptime();
     };
-    tapFrames();
+    // Zombie-socket liveness: after a status-ack stream error (code 500) the
+    // replacement socket sometimes registers as open but never receives
+    // pushes — observed as 49+ min of silence on an active account while the
+    // socket still answered requests and still got keepalive pongs. Only the
+    // absence of real data events reveals it.
     if (this.livenessTimer) clearInterval(this.livenessTimer);
     this.livenessTimer = setInterval(() => {
       if (this.sock !== sock || this.state !== 'open') return;
-      const idle = (osUptime() - this.lastFrameMono) * 1000;
+      const idle = (osUptime() - this.lastDataMono) * 1000;
       if (idle > 5 * 60_000) {
-        console.warn(`[whatsapp] zombie socket: no frames for ${Math.round(idle / 1000)}s awake while open — recycling`);
+        console.warn(`[whatsapp] zombie socket: no data events for ${Math.round(idle / 1000)}s awake while open — recycling`);
         this.lastError = 'stale connection recycled (no data for 5 min)';
-        // Retire via Baileys' own end() so the old socket is marked closed and
-        // cannot reconnect underneath us; wait for its close before connecting
-        // again so two sockets never share the device id (that is what makes
-        // WhatsApp flag the device as contested → endless 440 'replaced').
         this.sock = null;
         this.state = 'close';
         this.retiringSock = sock;
@@ -380,13 +380,14 @@ export class WhatsAppProvider implements Provider {
           void this.connect();
         }, 3000);
       }
-    }, 2 * 60_000);
-    sock.ev.on('messages.upsert', ({ messages, type }) => void this.onMessages(messages, type));
-    sock.ev.on('messages.update', (updates) => this.onMessageUpdates(updates));
-    sock.ev.on('messages.reaction', (items) => void this.onReactions(items));
-    sock.ev.on('messaging-history.set', ({ messages, chats, contacts }) =>
-      void this.onHistory(messages, chats, contacts)
-    );
+    }, 60_000);
+    sock.ev.on('messages.upsert', (p) => { markData(); return void this.onMessages(p.messages, p.type); });
+    sock.ev.on('messages.update', (updates) => { markData(); return this.onMessageUpdates(updates); });
+    sock.ev.on('messages.reaction', (items) => { markData(); return void this.onReactions(items); });
+    sock.ev.on('messaging-history.set', (p) => {
+      markData();
+      return void this.onHistory(p.messages, p.chats, p.contacts);
+    });
     // Disappearing-messages setting changes (toggled on/off in a chat).
     // undefined = update doesn't mention the setting (leave as-is);
     // null = explicitly turned off; number = duration in seconds.
@@ -397,13 +398,16 @@ export class WhatsAppProvider implements Provider {
       setChatEphemeral(`${this.accountId}:${remoteId}`, Number(expiration ?? 0));
     };
     sock.ev.on('chats.update', (updates) => {
+      markData();
       for (const u of updates) void syncEphemeral(u.id, u.ephemeralExpiration);
     });
     sock.ev.on('chats.upsert', (chats) => {
+      markData();
       for (const c of chats) void syncEphemeral(c.id, c.ephemeralExpiration);
     });
     // Read/delivery receipts for our outgoing messages.
     sock.ev.on('message-receipt.update', (updates) => {
+      markData();
       if (!this.accountId) return;
       void (async () => {
         for (const { key, receipt } of updates) {
