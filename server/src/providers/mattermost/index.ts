@@ -16,6 +16,7 @@ import {
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
 import { ingest } from '../../services/ingest.js';
 import { broadcast, broadcastTyping } from '../../realtime/sse.js';
+import { onConnectivityChange } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
 import type { Chat, Message } from '../../types.js';
 import type { Provider, SendPayload, SendResult } from '../types.js';
@@ -128,6 +129,7 @@ export class MattermostProvider implements Provider {
   private authFailed = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastWsTraffic = 0;
+  private connectivityInstalled = false;
   private healthTimer: NodeJS.Timeout | null = null;
   private userCache = new Map<string, string>(); // user id -> username
   private channelCache = new Map<string, MmChannel>(); // channel id -> channel
@@ -153,7 +155,26 @@ export class MattermostProvider implements Provider {
     if (this.state === 'open') void this.syncChannels();
   }
 
+  /** Suspend/resume + network drops: the coordinator calls us once the
+   *  network is verified; drop the (stale) WS so exactly one fresh one opens. */
+  private installConnectivityHandler(): void {
+    if (this.connectivityInstalled) return;
+    this.connectivityInstalled = true;
+    onConnectivityChange((reason) => {
+      if (this.state !== 'open') return;
+      console.log(`[mattermost] ${reason}: reconnecting websocket`);
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => this.connectWs(), 2000);
+      try {
+        this.ws?.close();
+      } catch {
+        /* already closed */
+      }
+    });
+  }
+
   async start(): Promise<void> {
+    this.installConnectivityHandler();
     if (!getKv('mattermost:url') || !this.token) {
       console.log('[mattermost] not configured — connect via the Accounts dialog');
       return;

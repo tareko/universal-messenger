@@ -10,6 +10,7 @@ import { startProviders, providerStatuses } from './providers/registry.js';
 import { syncContacts, getCarddavStatus } from './contacts/carddav.js';
 import { computeFrequentContacts } from './ai/tagging.js';
 import { createTag, getTags } from './store/db.js';
+import { startConnectivityWatch } from './services/connectivity.js';
 
 async function main() {
   checkConfig();
@@ -108,6 +109,9 @@ async function main() {
   // Stats-driven tags (frequent contact) — at boot and daily.
   void computeFrequentContacts();
   setInterval(() => void computeFrequentContacts(), 24 * 3600_000);
+  // Watch for suspend/resume + network drops; providers react via
+  // onConnectivityChange (one clean reconnect after the network is verified).
+  startConnectivityWatch();
   await startProviders();
 }
 

@@ -21,6 +21,7 @@ import {
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
 import { ingest } from '../../services/ingest.js';
 import { broadcast, broadcastTyping } from '../../realtime/sse.js';
+import { onConnectivityChange } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
 import type { Chat, Message } from '../../types.js';
 import type { Provider, SendPayload, SendResult } from '../types.js';
@@ -89,7 +90,29 @@ export class SignalProvider implements Provider {
 
   // ---------- lifecycle ----------
 
+  /** Suspend/resume + network drops: reopen the receive WS once the
+   *  network is verified (the sidecar link also drops on suspend). */
+  private installConnectivityHandler(): void {
+    if (this.connectivityInstalled) return;
+    this.connectivityInstalled = true;
+    onConnectivityChange((reason) => {
+      if (this.state !== 'open') return;
+      console.log(`[signal] ${reason}: reopening receive stream`);
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connectWs();
+      }, 2000);
+      try {
+        this.ws?.close();
+      } catch {
+        /* already closed */
+      }
+    });
+  }
+
   async start(): Promise<void> {
+    this.installConnectivityHandler();
     if (!getKv('signal:enabled')) {
       console.log('[signal] not configured — set it up via the Accounts dialog');
       return;
@@ -204,6 +227,7 @@ export class SignalProvider implements Provider {
   private uuidToNumber = new Map<string, string>();
   private lastContactSync = 0;
   private healthTimer: NodeJS.Timeout | null = null;
+  private connectivityInstalled = false;
 
   /** Group names + members from the sidecar. Messages often carry no
    *  groupInfo.name, so chats created from them end up untitled (and before

@@ -55,6 +55,7 @@ import {
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
 import { ingest, ingestBatch } from '../../services/ingest.js';
 import { broadcast, broadcastTyping } from '../../realtime/sse.js';
+import { onConnectivityChange } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
 import type { NormalizedMessage } from '../types.js';
 
@@ -118,6 +119,8 @@ export class WhatsAppProvider implements Provider {
   private lastDataMono = osUptime();
   /** A Baileys socket we asked to end but whose close hasn't landed yet. */
   private retiringSock: { ws?: unknown } | null = null;
+  private replacedStreak = 0;
+  private connectivityInstalled = false;
   private livenessTimer: NodeJS.Timeout | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private nextRecoveryAt = 0;
@@ -125,7 +128,40 @@ export class WhatsAppProvider implements Provider {
   private pendingGroupTitle = new Set<string>();
   private wasPaired = false;
 
+  /** Suspend/resume + network drops, handled in one place: the old socket is
+   *  dead but may not know it yet, and reconnecting before the network is
+   *  actually up is what produced the 408 storms and the contested-device 440
+   *  loops. The coordinator only calls us once the network is VERIFIED, so
+   *  here we retire cleanly and reconnect exactly once. */
+  private installConnectivityHandler(): void {
+    if (this.connectivityInstalled) return;
+    this.connectivityInstalled = true;
+    onConnectivityChange((reason) => {
+      if (this.state !== 'open' && !this.sock) return; // nothing to retire
+      console.log(`[whatsapp] ${reason}: retiring stale socket for a clean reconnect`);
+      const prev = this.sock;
+      this.sock = null;
+      this.state = 'close';
+      if (prev) {
+        this.retiringSock = prev;
+        void Promise.resolve(prev.end(undefined))
+          .catch(() => {})
+          .finally(() => {
+            if (this.retiringSock === prev) this.retiringSock = null;
+          });
+      }
+      // Let the network settle a little longer, then one clean connect.
+      this.reconnectAttempts = 0;
+      this.nextRecoveryAt = Date.now();
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        void this.connect();
+      }, 3000);
+    });
+  }
+
   async start(): Promise<void> {
+    this.installConnectivityHandler();
     // Auto-connect only if we have persisted credentials to resume.
     if (existsSync(sessionDir) && readdirSync(sessionDir).length > 0) {
       await this.connect();
@@ -340,7 +376,7 @@ export class WhatsAppProvider implements Provider {
     }, 60_000);
 
     sock.ev.on('creds.update', saveCreds);
-    sock.ev.on('connection.update', (u) => void this.onConnection(u));
+    sock.ev.on('connection.update', (u) => void this.onConnection(u, sock));
     // Zombie-socket liveness: WhatsApp sometimes leaves a connection 'open'
     // but silently stops pushing to it (seen after a 503/500 on a status ack:
     // 55 min of nothing, socket fine, backlog only on reconnect). Baileys'
@@ -504,12 +540,35 @@ export class WhatsAppProvider implements Provider {
    *  expiry — a normal restart of the flow — from a refusal before any QR). */
   private qrIssued = false;
 
-  private async onConnection(u: Partial<ConnectionState>): Promise<void> {
+  private async onConnection(u: Partial<ConnectionState>, originSock?: WASocket): Promise<void> {
     const err = u.lastDisconnect?.error as
       | { message?: string; output?: { statusCode?: number; payload?: unknown } }
       | undefined;
     const code = err?.output?.statusCode;
     if (u.connection === 'close') {
+      // Retire the socket that just closed. After a network blip (408 on
+      // wake-from-suspend) Baileys' own socket can re-handshake by itself the
+      // moment the network returns — racing our retry and briefly putting TWO
+      // sockets on one device id. WhatsApp then flags the device as contested
+      // and answers every later connect with 440 'conflict/replaced'
+      // ('connected as undefined', nothing works). end() marks it closed so
+      // it cannot come back, and connect() waits for the retirement to land.
+      if (originSock && originSock === this.sock) {
+        const dying = originSock;
+        this.sock = null;
+        this.retiringSock = dying;
+        try {
+          void Promise.resolve(dying.end(undefined))
+            .catch(() => {})
+            .finally(() => {
+              if (this.retiringSock === dying) this.retiringSock = null;
+            });
+        } catch {
+          if (this.retiringSock === dying) this.retiringSock = null;
+        }
+      } else {
+        this.sock = null;
+      }
       const REASONS: Record<number, string> = {
         400: 'bad request',
         401: 'logged out — session invalid, re-link with QR',
@@ -644,7 +703,18 @@ export class WhatsAppProvider implements Provider {
             this.rejections405 += 1;
             this.versionRejected = true;
             setKv('whatsapp:wa_version_ts', '0');
+          } else if (code === DisconnectReason.connectionReplaced) {
+            // 440 'replaced': the device is contested. Retrying fast keeps it
+            // contested (129 attempts in an hour observed). Give WhatsApp a
+            // long, quiet window to forget the other connection.
+            this.replacedStreak = (this.replacedStreak ?? 0) + 1;
+            const calm = Math.min(30 * 60_000, 30_000 * 2 ** Math.min(this.replacedStreak, 6));
+            this.nextRecoveryAt = Date.now() + calm;
+            console.log(
+              `[whatsapp] device contested (replaced x${this.replacedStreak}) — backing off ${Math.round(calm / 1000)}s`
+            );
           } else {
+            this.replacedStreak = 0;
             this.rejections405 = 0;
           }
           const cooldown = this.rejections405 >= 4;
