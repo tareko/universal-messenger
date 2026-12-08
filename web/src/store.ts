@@ -367,6 +367,12 @@ export const useStore = create<StoreState>((set, get) => ({
     bumpChat(targetChatId, opt, set);
     try {
       const res = await api.send(targetChatId, body, quoted?.id, mentions);
+      // This success supersedes failed placeholders from earlier attempts.
+      set((s) => ({
+        messages: s.messages.filter(
+          (m) => !(m.id !== optId && m.id.startsWith('opt-') && m.status === 'failed' && m.body === body)
+        ),
+      }));
       patchMessage(set, optId, { id: res.id || optId, status: 'sent' });
     } catch (e) {
       patchMessage(set, optId, { status: 'failed', error: (e as Error).message });
@@ -623,13 +629,24 @@ export const useStore = create<StoreState>((set, get) => ({
             (m.status === 'sending' || m.status === 'sent') &&
             Math.abs(m.ts - msg.ts) < 60000
         );
+        // A failed placeholder from an earlier attempt of this same text is
+        // superseded by this success — drop it instead of leaving a stale
+        // bubble with an old tick next to the real message.
+        const staleFailed = messages.filter(
+          (m) =>
+            m.outgoing === 1 &&
+            m.id.startsWith('opt-') &&
+            m.status === 'failed' &&
+            m.body === msg.body
+        );
         if (ph >= 0) {
-          const next = [...messages];
-          next[ph] = { ...next[ph], ...msg, status: 'sent' as const };
+          const next = messages.filter((m) => !staleFailed.includes(m));
+          const idx = next.findIndex((m) => m.id === messages[ph].id);
+          if (idx >= 0) next[idx] = { ...next[idx], ...msg, status: 'sent' as const };
           set({ messages: next });
-        } else {
+        } else if (staleFailed.length) {
           set({
-            messages: [...messages, { ...msg, status: 'sent' as const }].sort((a, b) => a.ts - b.ts),
+            messages: [...messages.filter((m) => !staleFailed.includes(m)), { ...msg, status: 'sent' as const }].sort((a, b) => a.ts - b.ts),
           });
         }
       } else {
