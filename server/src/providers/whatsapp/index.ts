@@ -225,7 +225,15 @@ export class WhatsAppProvider implements Provider {
   }
 
   status(): string {
-    if (this.state === 'open') return this.state;
+    // 'open' with no identity (connected as undefined) is NOT connected: it is
+    // the contested-device state, sends fail, nothing is received. Never report
+    // it as healthy.
+    if (this.state === 'open' && this.accountId) return this.state;
+    if (this.state === 'open' && !this.accountId) {
+      const waitMs = this.nextRecoveryAt - Date.now();
+      const inMin = waitMs > 0 ? `; next attempt in ${Math.ceil(waitMs / 60_000)}m` : '';
+      return `contested — WhatsApp sees this device as connected elsewhere${inMin}`;
+    }
     // No session = unlinked. Say so instead of "close": reconnects can't help,
     // only a QR link (Accounts dialog) can — the popover offers no ↻ for this.
     const hasSession = existsSync(sessionDir) && readdirSync(sessionDir).length > 0;
@@ -241,8 +249,14 @@ export class WhatsAppProvider implements Provider {
     // No session = 'idle' for the UI (not linked; Accounts offers "Connect"),
     // never a leftover 'close' (which made it show stale unlink controls).
     const hasSession = existsSync(sessionDir) && readdirSync(sessionDir).length > 0;
+    // A socket with no identity is not connected — present it as 'close' so
+    // the UI shows disconnected instead of a fake 'open'.
     const state: WaState =
-      !hasSession && this.state !== 'qr' && this.state !== 'connecting' ? 'idle' : this.state;
+      this.state === 'open' && !this.accountId
+        ? 'close'
+        : !hasSession && this.state !== 'qr' && this.state !== 'connecting'
+          ? 'idle'
+          : this.state;
     return {
       state,
       qr: state === 'qr' ? this.qr : null,
@@ -258,8 +272,20 @@ export class WhatsAppProvider implements Provider {
     // socket is still winding down, wait for it to finish closing first.
     // Overlap is what makes WhatsApp flag the device as contested and answer
     // every later attempt with 440 'conflict/replaced'.
+    // Wait for any predecessor to be FULLY retired (its close landed, or the
+    // bounded wait expired). This is the single guarantee that two sockets
+    // never share the device id — the cause of every contested-device episode.
     if (this.retiringSock) {
-      for (let i = 0; i < 30 && this.retiringSock; i++) await new Promise((r) => setTimeout(r, 200));
+      const dying = this.retiringSock;
+      console.log('[whatsapp] waiting for previous socket to finish closing…');
+      await new Promise<void>((resolve) => {
+        const t0 = Date.now();
+        const poll = () => {
+          if (this.retiringSock !== dying || Date.now() - t0 > 10_000) return resolve();
+          setTimeout(poll, 250);
+        };
+        poll();
+      });
     }
     mkdirSync(sessionDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
@@ -396,9 +422,12 @@ export class WhatsAppProvider implements Provider {
     this.livenessTimer = setInterval(() => {
       if (this.sock !== sock || this.state !== 'open') return;
       const idle = (osUptime() - this.lastDataMono) * 1000;
-      if (idle > 5 * 60_000) {
+      // 20 min, not 5: an evening lull of 6+ min with zero messages is normal
+      // (verified against the day before) and a false recycle is WORSE than a
+      // zombie — it was the direct cause of the contested-device 440 loops.
+      if (idle > 20 * 60_000) {
         console.warn(`[whatsapp] zombie socket: no data events for ${Math.round(idle / 1000)}s awake while open — recycling`);
-        this.lastError = 'stale connection recycled (no data for 5 min)';
+        this.lastError = 'stale connection recycled (no data for 20 min)';
         this.sock = null;
         this.state = 'close';
         this.retiringSock = sock;
@@ -705,14 +734,23 @@ export class WhatsAppProvider implements Provider {
             setKv('whatsapp:wa_version_ts', '0');
           } else if (code === DisconnectReason.connectionReplaced) {
             // 440 'replaced': the device is contested. Retrying fast keeps it
-            // contested (129 attempts in an hour observed). Give WhatsApp a
-            // long, quiet window to forget the other connection.
-            this.replacedStreak = (this.replacedStreak ?? 0) + 1;
+            // contested (191 attempts / 3.5h observed). The calm period MUST be
+            // the actual retry delay — the old code set nextRecoveryAt (which
+            // only gates the recovery sweep) and then fell through to the
+            // normal reconnect timer, so it reconnected seconds later anyway.
+            this.replacedStreak += 1;
             const calm = Math.min(30 * 60_000, 30_000 * 2 ** Math.min(this.replacedStreak, 6));
+            this.reconnectAttempts = 0;
             this.nextRecoveryAt = Date.now() + calm;
             console.log(
-              `[whatsapp] device contested (replaced x${this.replacedStreak}) — backing off ${Math.round(calm / 1000)}s`
+              `[whatsapp] device contested (replaced x${this.replacedStreak}) — next attempt in ${Math.round(calm / 1000)}s`
             );
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
+              void this.connect();
+            }, calm);
+            broadcast({ type: 'accounts', data: listAccounts() });
+            return;
           } else {
             this.replacedStreak = 0;
             this.rejections405 = 0;
