@@ -120,6 +120,8 @@ export class WhatsAppProvider implements Provider {
   /** A Baileys socket we asked to end but whose close hasn't landed yet. */
   private retiringSock: { ws?: unknown } | null = null;
   private replacedStreak = 0;
+  /** Wall time the current socket reached 'open'. */
+  private openedAt = 0;
   private connectivityInstalled = false;
   private livenessTimer: NodeJS.Timeout | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
@@ -138,17 +140,29 @@ export class WhatsAppProvider implements Provider {
     this.connectivityInstalled = true;
     onConnectivityChange((reason) => {
       if (this.state !== 'open' && !this.sock) return; // nothing to retire
+      // Only retire a socket that is actually STALE. The zombie monitor and
+      // the normal 408 path usually reconnect within seconds of a blip; if
+      // the coordinator then retires that fresh, healthy socket it causes the
+      // very overlap it exists to prevent (every contested episode tonight
+      // started this way). Fresh = received data in the last 60s, or opened
+      // in the last 60s.
+      const sinceData = (osUptime() - this.lastDataMono) * 1000;
+      const sinceOpen = Date.now() - this.openedAt;
+      if (sinceData < 60_000 || sinceOpen < 60_000) {
+        console.log(
+          `[whatsapp] ${reason}: socket already fresh (data ${Math.round(sinceData / 1000)}s ago, opened ${Math.round(sinceOpen / 1000)}s ago) — leaving it alone`
+        );
+        return;
+      }
       console.log(`[whatsapp] ${reason}: retiring stale socket for a clean reconnect`);
       const prev = this.sock;
       this.sock = null;
       this.state = 'close';
       if (prev) {
         this.retiringSock = prev;
-        void Promise.resolve(prev.end(undefined))
-          .catch(() => {})
-          .finally(() => {
-            if (this.retiringSock === prev) this.retiringSock = null;
-          });
+        void this.retireSocket(prev).finally(() => {
+          if (this.retiringSock === prev) this.retiringSock = null;
+        });
       }
       // Let the network settle a little longer, then one clean connect.
       this.reconnectAttempts = 0;
@@ -202,11 +216,8 @@ export class WhatsAppProvider implements Provider {
     this.sock = null;
     if (prev) {
       this.retiringSock = prev;
-      void Promise.resolve(prev.end(undefined))
-        .catch(() => {})
-        .finally(() => {
-          if (this.retiringSock === prev) this.retiringSock = null;
-        });
+      await this.retireSocket(prev);
+      if (this.retiringSock === prev) this.retiringSock = null;
     }
     this.reconnectAttempts = 0;
     this.recoveryFailures = 0;
@@ -264,6 +275,53 @@ export class WhatsAppProvider implements Provider {
       // While pairing: 'connecting' with an explanation once a refusal lands.
       pairingError: hasSession ? null : this.pairingError,
     };
+  }
+
+  /**
+   * Fully retire a Baileys socket BEFORE another is opened.
+   *
+   * Baileys' end() removes every listener from the WebSocket and then closes
+   * it asynchronously — so callers that await end() and connect immediately
+   * race the real TCP close, and for a few hundred ms TWO sockets share the
+   * device id. WhatsApp flags that as a contested device and answers every
+   * later attempt with 440 'replaced' ('connected as undefined'). That race
+   * was the cause of every contested episode.
+   *
+   * This closes the WebSocket ourselves, waits for its ACTUAL close event
+   * (bounded), then runs end() so Baileys' internal state is cleaned up.
+   */
+  private async retireSocket(sock: WASocket | null): Promise<void> {
+    if (!sock) return;
+    type WsLike = {
+      readyState: number;
+      CLOSED: number;
+      on: (e: string, cb: () => void) => unknown;
+      off: (e: string, cb: () => void) => unknown;
+      close: () => void;
+    };
+    const ws = (sock as unknown as { ws?: WsLike }).ws;
+    await new Promise<void>((resolve) => {
+      if (!ws || ws.readyState === WebSocket.CLOSED) return resolve();
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        ws.off('close', finish);
+        resolve();
+      };
+      ws.on('close', finish);
+      setTimeout(finish, 3000).unref(); // bounded; never block forever
+      try {
+        ws.close();
+      } catch {
+        finish();
+      }
+    });
+    try {
+      await Promise.resolve(sock.end(undefined));
+    } catch {
+      /* already ended */
+    }
   }
 
   async connect(): Promise<void> {
@@ -431,15 +489,9 @@ export class WhatsAppProvider implements Provider {
         this.sock = null;
         this.state = 'close';
         this.retiringSock = sock;
-        try {
-          void Promise.resolve(sock.end(undefined))
-            .catch(() => {})
-            .finally(() => {
-              if (this.retiringSock === sock) this.retiringSock = null;
-            });
-        } catch {
-          this.retiringSock = null;
-        }
+        void this.retireSocket(sock).finally(() => {
+          if (this.retiringSock === sock) this.retiringSock = null;
+        });
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
           void this.connect();
@@ -586,15 +638,9 @@ export class WhatsAppProvider implements Provider {
         const dying = originSock;
         this.sock = null;
         this.retiringSock = dying;
-        try {
-          void Promise.resolve(dying.end(undefined))
-            .catch(() => {})
-            .finally(() => {
-              if (this.retiringSock === dying) this.retiringSock = null;
-            });
-        } catch {
+        void this.retireSocket(dying).finally(() => {
           if (this.retiringSock === dying) this.retiringSock = null;
-        }
+        });
       } else {
         this.sock = null;
       }
@@ -628,6 +674,7 @@ export class WhatsAppProvider implements Provider {
     if (u.connection === 'open') {
       this.state = 'open';
       this.lastError = null;
+      this.openedAt = Date.now();
       this.recoveryFailures = 0;
       this.qr = null;
       this.wasPaired = true;
