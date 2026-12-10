@@ -206,6 +206,30 @@ export class WhatsAppProvider implements Provider {
     }
   }
 
+  /** Drop EVERY piece of live socket state so the next connect() is exactly
+   *  like a fresh process start (the one thing proven to clear a contested
+   *  device). Waits for the socket to be fully closed first. */
+  private fullTeardown(): void {
+    for (const t of [this.reconnectTimer, this.connectWatchdog, this.stableTimer]) {
+      if (t) clearTimeout(t);
+    }
+    if (this.livenessTimer) clearInterval(this.livenessTimer);
+    this.reconnectTimer = null;
+    this.connectWatchdog = null;
+    this.stableTimer = null;
+    this.livenessTimer = null;
+    this.qr = null;
+    const prev = this.sock;
+    this.sock = null;
+    this.state = 'close';
+    if (prev) {
+      this.retiringSock = prev;
+      void this.retireSocket(prev).finally(() => {
+        if (this.retiringSock === prev) this.retiringSock = null;
+      });
+    }
+  }
+
   /** Manual reconnect: tear the socket down (unlike connect(), which
    *  early-returns while a socket exists) and connect fresh. */
   async reconnect(): Promise<void> {
@@ -646,6 +670,15 @@ export class WhatsAppProvider implements Provider {
       // and answers every later connect with 440 'conflict/replaced'
       // ('connected as undefined', nothing works). end() marks it closed so
       // it cannot come back, and connect() waits for the retirement to land.
+      if (originSock && originSock !== this.sock) {
+        // A LATE close from a socket we already retired (its 'close' event
+        // lands seconds after we recycled it). This is not a new
+        // disconnection: it must not null the current (possibly fresh, healthy)
+        // socket and must not schedule a second reconnect — doing both was what
+        // overlapped two sockets and produced the contested-device 440 loop.
+        console.log('[whatsapp] ignoring late close from an already-retired socket');
+        return;
+      }
       if (originSock && originSock === this.sock) {
         const dying = originSock;
         this.sock = null;
@@ -798,12 +831,18 @@ export class WhatsAppProvider implements Provider {
             // only gates the recovery sweep) and then fell through to the
             // normal reconnect timer, so it reconnected seconds later anyway.
             this.replacedStreak += 1;
-            const calm = Math.min(30 * 60_000, 30_000 * 2 ** Math.min(this.replacedStreak, 6));
             this.reconnectAttempts = 0;
+            this.replacedStreak >= 3
+              ? console.log('[whatsapp] device contested x3 — full teardown (what a process restart does; proven to recover)')
+              : console.log(`[whatsapp] device contested (replaced x${this.replacedStreak})`);
+            // After 3 consecutive 'replaced', backing off longer does NOT help —
+            // observed: 3h locked out with 30-min waits, while a fresh process
+            // connected first try. The contested state lives in this process's
+            // stale socket/key-store state, so tear everything down and start
+            // completely clean after a short calm.
+            const calm = this.replacedStreak >= 3 ? 10_000 : 30_000 * this.replacedStreak;
             this.nextRecoveryAt = Date.now() + calm;
-            console.log(
-              `[whatsapp] device contested (replaced x${this.replacedStreak}) — next attempt in ${Math.round(calm / 1000)}s`
-            );
+            if (this.replacedStreak >= 3) this.fullTeardown();
             this.reconnectTimer = setTimeout(() => {
               this.reconnectTimer = null;
               void this.connect();
