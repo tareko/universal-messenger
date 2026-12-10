@@ -401,6 +401,18 @@ export class WhatsAppProvider implements Provider {
       }
       this.versionRejected = false;
     }
+    // Backlog on reconnect: Baileys SKIPS the history-sync wait whenever
+    // accountSyncCounter > 0 ("the device already has its data") and goes
+    // online immediately — then the server's RECENT sync notification is
+    // processed as an ordinary message and the missed backlog is dropped.
+    // Resetting the counter before every connect makes each reconnect behave
+    // like a fresh link: Baileys waits for the RECENT sync (~2s) and ingests
+    // everything missed while we were suspended/offline. Verified: complete
+    // backlogs on Dec 6–8 (counter 0), partial/none on Dec 9 (counter 1).
+    if (state.creds.accountSyncCounter) {
+      state.creds.accountSyncCounter = 0;
+      setKv('whatsapp:last_sweep', '0'); // also re-run the group sweep
+    }
     this.state = 'connecting';
     this.qr = null;
     this.qrIssued = false;
