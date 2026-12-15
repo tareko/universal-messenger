@@ -1,5 +1,5 @@
 import { mkdirSync, rmSync, existsSync, readdirSync, readFileSync } from 'node:fs';
-import { uptime as osUptime } from 'node:os';
+import { monoSeconds as osUptime } from '../../services/monotonic.js';
 import { resolve } from 'node:path';
 import makeWASocket, {
   DisconnectReason,
@@ -55,7 +55,7 @@ import {
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
 import { ingest, ingestBatch } from '../../services/ingest.js';
 import { broadcast, broadcastTyping } from '../../realtime/sse.js';
-import { onConnectivityChange } from '../../services/connectivity.js';
+import { onConnectivityChange, waitUntilOnline } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
 import type { NormalizedMessage } from '../types.js';
 
@@ -528,10 +528,18 @@ export class WhatsAppProvider implements Provider {
         void this.retireSocket(sock).finally(() => {
           if (this.retiringSock === sock) this.retiringSock = null;
         });
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          void this.connect();
-        }, 3000);
+        void (async () => {
+          // A resume/recycle usually coincides with the network coming back;
+          // wait until it is verified instead of racing it into 408s.
+          await this.retireSocket(sock);
+          if (this.retiringSock === sock) this.retiringSock = null;
+          await waitUntilOnline(45_000);
+          if (this.sock) return; // someone already reconnected
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            void this.connect();
+          }, 1000);
+        })();
       }
     }, 60_000);
     sock.ev.on('messages.upsert', (p) => { markData(); return void this.onMessages(p.messages, p.type); });

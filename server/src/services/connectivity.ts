@@ -1,4 +1,4 @@
-import { uptime as osUptime } from 'node:os';
+import { monoSeconds as osUptime } from './monotonic.js';
 
 /**
  * Connectivity / resume coordinator.
@@ -135,6 +135,24 @@ export function startConnectivityWatch(intervalMs = 20_000): void {
     .finally(() => {
       probeInFlight = false;
     });
+}
+
+/**
+ * Resolve once the network is verified online (probing until it is, up to
+ * `timeoutMs`). Called before reconnecting after a resume/recycle so the first
+ * attempt doesn't land on a half-up network and burn retries on 408s.
+ */
+export async function waitUntilOnline(timeoutMs = 45_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (online === true) return true;
+    if (await probeOnce()) {
+      online = true;
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return false;
 }
 
 /** Register a handler called (once per transition, after network is verified). */
