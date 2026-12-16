@@ -235,13 +235,59 @@ export const EMOJIS: EmojiDef[] = [
   { char: '🌍', shortcodes: ['earth', 'world', 'globe'] },
 ];
 
-/** Aliases the dataset's slugs don't cover. */
+/**
+ * Everyday synonyms the dataset's official Unicode names don't cover.
+ * Keyed by emoji CHARACTER (stable) rather than slug (changes between
+ * dataset versions). People search "tada", not "party popper".
+ */
 const ALIASES: Record<string, string[]> = {
-  cook: ['chef'],
-  man_cook: ['chef', 'chefman'],
-  woman_cook: ['chef', 'chefwoman'],
-  pinched_fingers: ['chefskiss', 'chefs kiss', 'kiss finger'],
-  cooking: ['fryingpan', 'frypan', 'egg'],
+  '🎉': ['tada', 'congrats', 'congratulations', 'celebrate', 'celebration', 'yay', 'party'],
+  '🎊': ['confetti', 'congrats', 'celebration', 'party'],
+  '🥳': ['party', 'celebrate', 'birthday', 'congrats', 'woohoo'],
+  '🎂': ['birthday', 'cake', 'happy birthday'],
+  '🎁': ['gift', 'present', 'birthday'],
+  '🙏': ['thanks', 'thank you', 'please', 'pray', 'prayer', 'namaste'],
+  '😮': ['wow', 'surprised', 'omg', 'shock'],
+  '😲': ['wow', 'astonished', 'shocked', 'omg'],
+  '😃': ['happy', 'smile', 'grin', 'yes', 'yay'],
+  '😀': ['happy', 'smile', 'grin'],
+  '😂': ['laugh', 'lol', 'lmao', 'haha', 'funny', 'rofl'],
+  '🤔': ['hmm', 'think', 'thinking', 'wonder'],
+  '🙌': ['hooray', 'yay', 'praise', 'celebrate', 'hands up'],
+  '👏': ['clap', 'applause', 'bravo', 'well done'],
+  '💪': ['strong', 'strength', 'flex', 'power'],
+  '🤞': ['fingers crossed', 'hope', 'luck', 'good luck'],
+  '🤙': ['call me', 'shaka', 'hang loose'],
+  '🙋': ['me', 'hand up', 'volunteer', 'question'],
+  '🤝': ['deal', 'agreement', 'handshake', 'partnership'],
+  '💤': ['sleep', 'tired', 'zzz', 'bored'],
+  '🔥': ['fire', 'lit', 'hot', 'awesome', 'amazing'],
+  '❤️': ['love', 'heart', 'like'],
+  '👍': ['thumbs up', 'yes', 'agree', 'good', 'like', 'ok', 'okay', 'approve'],
+  '👎': ['thumbs down', 'no', 'disagree', 'bad', 'dislike'],
+  '💬': ['talk', 'chat', 'message', 'say'],
+  '📌': ['pin', 'pinned', 'note'],
+  '📅': ['date', 'calendar', 'schedule', 'appointment'],
+  '⏰': ['alarm', 'wake', 'time', 'reminder'],
+  '🏠': ['home', 'house'],
+  '🏥': ['hospital', 'doctor', 'medical', 'clinic'],
+  '💰': ['money', 'cash', 'rich', 'payment'],
+  '💵': ['money', 'cash', 'dollar', 'payment', 'paid'],
+  '📱': ['phone', 'mobile', 'cell'],
+  '📧': ['email', 'mail', 'envelope'],
+  '🚨': ['alert', 'emergency', 'siren', 'urgent', 'danger'],
+  '✅': ['check', 'done', 'yes', 'complete', 'ok', 'approved', 'confirmed'],
+  '❌': ['cross', 'no', 'cancel', 'wrong', 'error', 'deny'],
+  '⚠️': ['warning', 'caution', 'careful', 'attention'],
+  '🔁': ['repeat', 'loop', 'repost', 'forward'],
+  '💡': ['idea', 'lightbulb', 'tip'],
+  '🧑‍🍳': ['chef', 'cook', 'cooking'],
+  '👨‍🍳': ['chef', 'cook', 'man cook'],
+  '👩‍🍳': ['chef', 'cook', 'woman cook'],
+  '🍳': ['cooking', 'frying pan', 'egg', 'breakfast'],
+  '🤌': ['chef kiss', 'pinched fingers', 'italian', 'ma che vuoi'],
+  '⭐': ['star', 'favorite', 'favourite'],
+  '✨': ['sparkle', 'magic', 'shine', 'new'],
 };
 
 type FullEntry = { name: string; slug: string };
@@ -258,7 +304,7 @@ export function loadEmojiIndex(): Promise<EmojiDef[]> {
       const raw = mod.default as Record<string, FullEntry>;
       fullIndex = Object.entries(raw).map(([char, e]) => ({
         char,
-        shortcodes: [e.slug.replace(/_/g, ' '), ...(ALIASES[e.slug] ?? [])],
+        shortcodes: [e.slug.replace(/_/g, ' '), ...(ALIASES[char] ?? [])],
       }));
       return fullIndex;
     });
