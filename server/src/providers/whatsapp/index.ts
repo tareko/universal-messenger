@@ -54,7 +54,7 @@ import {
 } from '../../store/db.js';
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
 import { ingest, ingestBatch } from '../../services/ingest.js';
-import { broadcast, broadcastTyping } from '../../realtime/sse.js';
+import { broadcast, broadcastTyping, clientCount } from '../../realtime/sse.js';
 import { onConnectivityChange, waitUntilOnline } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
 import type { NormalizedMessage } from '../types.js';
@@ -519,9 +519,14 @@ export class WhatsAppProvider implements Provider {
       // 20 min, not 5: an evening lull of 6+ min with zero messages is normal
       // (verified against the day before) and a false recycle is WORSE than a
       // zombie — it was the direct cause of the contested-device 440 loops.
-      if (idle > 20 * 60_000) {
-        console.warn(`[whatsapp] zombie socket: no data events for ${Math.round(idle / 1000)}s awake while open — recycling`);
-        this.lastError = 'stale connection recycled (no data for 20 min)';
+      // Graduated: when a client is watching (someone has the app open) a
+      // quiet socket is suspicious after 3 min; when nobody is, wait 20 min
+      // so a genuinely quiet evening (~12 min between msgs at the quietest
+      // hour) never triggers a false recycle.
+      const threshold = clientCount() > 0 ? 3 * 60_000 : 20 * 60_000;
+      if (idle > threshold) {
+        console.warn(`[whatsapp] zombie socket: no data events for ${Math.round(idle / 1000)}s awake while open (clients: ${clientCount()}) — recycling`);
+        this.lastError = 'stale connection recycled (no data for a while)';
         this.sock = null;
         this.state = 'close';
         this.retiringSock = sock;

@@ -38,6 +38,13 @@ export function broadcast(event: SseEvent): void {
   }
 }
 
+/** Number of connected realtime clients (web/Android). Used to decide how
+ *  aggressively to probe for stale provider sockets: when someone is watching,
+ *  we notice fast; when nobody is, we wait longer and avoid false positives. */
+export function clientCount(): number {
+  return clients.size;
+}
+
 /** Relay a "someone is typing" hint (auto-expires client-side). */
 export function broadcastTyping(chatId: string, name: string | null, ttlMs = 6000): void {
   broadcast({ type: 'typing', data: { chatId, name, expiresAt: Date.now() + ttlMs } });
