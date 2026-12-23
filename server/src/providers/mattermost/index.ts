@@ -1,6 +1,8 @@
 import { getKv, setKv, purgeChats } from '../../store/db.js';
 import {
   addReaction,
+  fillMediaPending,
+  getMediaPending,
   getMessage,
   getOldestMessage,
   getOrCreateChat,
@@ -11,6 +13,7 @@ import {
   setChatLabel,
   setProviderAccountsStatus,
   updateMessageBody,
+  updateMessageMedia,
   upsertAccount,
 } from '../../store/db.js';
 import { saveMediaBuffer, saveUploadedMedia } from '../../services/media.js';
@@ -18,7 +21,7 @@ import { ingest } from '../../services/ingest.js';
 import { broadcast, broadcastTyping } from '../../realtime/sse.js';
 import { onConnectivityChange } from '../../services/connectivity.js';
 import { listAccounts } from '../registry.js';
-import type { Chat, Message } from '../../types.js';
+import type { Chat, MediaRef, Message } from '../../types.js';
 import type { Provider, SendPayload, SendResult } from '../types.js';
 
 type MmState = 'idle' | 'connecting' | 'open' | 'error';
@@ -69,7 +72,7 @@ interface MmPost {
   create_at: number;
   type?: string;
   file_ids?: string[];
-  metadata?: { files?: { id: string; mime_type?: string }[]; reactions?: MmReaction[] };
+  metadata?: { files?: { id: string; mime_type?: string; name?: string }[]; reactions?: MmReaction[] };
   pending_post_id?: string;
 }
 interface MmReaction {
@@ -582,7 +585,7 @@ export class MattermostProvider implements Provider {
     // Media: WS 'posted' events usually lack metadata.files — fall back to
     // file_ids + /files/<id>/info. Downloads all attachments (images inline,
     // other files as downloadable chips).
-    let media;
+    let media: MediaRef[] | undefined;
     let files: { id: string; mime_type?: string; name?: string }[] = post.metadata?.files ?? [];
     if (!files.length && post.file_ids?.length) {
       files = (
@@ -601,8 +604,9 @@ export class MattermostProvider implements Provider {
         )
       ).filter(Boolean);
     }
+    let mediaPending: string | undefined;
     if (opts.downloadMedia && files.length) {
-      const refs = [];
+      const refs: MediaRef[] = [];
       for (const f of files) {
         try {
           const res = await fetch(`${this.base}/files/${f.id}`, {
@@ -617,6 +621,11 @@ export class MattermostProvider implements Provider {
         }
       }
       if (refs.length) media = refs;
+    } else if (files.length) {
+      // History sync / scroll-back: don't download eagerly — store the file
+      // refs so the UI can fetch each attachment lazily when it's scrolled into
+      // view (the same media_pending path WhatsApp history media uses).
+      mediaPending = JSON.stringify(files);
     }
     if (!post.message && !files.length) return false;
 
@@ -633,11 +642,29 @@ export class MattermostProvider implements Provider {
         outgoing,
         body: post.message ?? '',
         media,
+        mediaPending,
         quotedRemoteId: post.root_id || undefined,
       },
       'poll',
       opts.notify
     );
+
+    // The post may already exist from an earlier text-only history scan (or a
+    // WS event missed during suspend) — heal the missing attachment instead of
+    // silently dropping it on the id dedup.
+    if (!stored && files.length && this.accountId) {
+      const fullId = `${this.accountId}:${post.id}`;
+      const existing = getMessage(fullId);
+      if (existing && !existing.media?.length && !existing.deleted) {
+        if (media?.length) updateMessageMedia(fullId, media);
+        else if (mediaPending) fillMediaPending(fullId, mediaPending);
+        const updated = getMessage(fullId);
+        if (updated) {
+          updated.reactions = getReactionsForMessage(fullId);
+          broadcast({ type: 'message-updated', data: updated });
+        }
+      }
+    }
 
     // Snapshot reactions embedded in post metadata.
     if (stored && post.metadata?.reactions?.length) {
@@ -656,6 +683,47 @@ export class MattermostProvider implements Provider {
       }
     }
     return stored;
+  }
+
+  /**
+   * Lazy attachment download for messages stored from history sync / scroll-back
+   * (media_pending holds the Mattermost file refs). Called by /api/media/fetch
+   * when a bubble scrolls into view.
+   */
+  async downloadPendingMedia(message: Message): Promise<boolean> {
+    if (this.state !== 'open' || !this.token) return false;
+    const raw = getMediaPending(message.id);
+    if (!raw) return false;
+    let files: { id: string; mime_type?: string; name?: string }[];
+    try {
+      files = JSON.parse(raw) as { id: string; mime_type?: string; name?: string }[];
+    } catch {
+      return false;
+    }
+    if (!files.length) return false;
+    const postId = message.id.slice(message.accountId.length + 1);
+    const refs: MediaRef[] = [];
+    for (const f of files) {
+      try {
+        const res = await fetch(`${this.base}/files/${f.id}`, {
+          signal: AbortSignal.timeout(30000),
+          headers: { Authorization: `Bearer ${this.token}` },
+        });
+        if (!res.ok) continue;
+        const buf = Buffer.from(await res.arrayBuffer());
+        refs.push(saveMediaBuffer(buf, f.mime_type ?? 'application/octet-stream', postId + f.id, f.name ?? undefined));
+      } catch {
+        /* skip failed file, try the rest */
+      }
+    }
+    if (!refs.length) return false;
+    updateMessageMedia(message.id, refs);
+    const updated = getMessage(message.id);
+    if (updated) {
+      updated.reactions = getReactionsForMessage(message.id);
+      broadcast({ type: 'message-updated', data: updated });
+    }
+    return true;
   }
 
   /**
