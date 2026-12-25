@@ -425,18 +425,11 @@ export class WhatsAppProvider implements Provider {
       }
       this.versionRejected = false;
     }
-    // Backlog on reconnect: Baileys SKIPS the history-sync wait whenever
-    // accountSyncCounter > 0 ("the device already has its data") and goes
-    // online immediately — then the server's RECENT sync notification is
-    // processed as an ordinary message and the missed backlog is dropped.
-    // Resetting the counter before every connect makes each reconnect behave
-    // like a fresh link: Baileys waits for the RECENT sync (~2s) and ingests
-    // everything missed while we were suspended/offline. Verified: complete
-    // backlogs on Dec 6–8 (counter 0), partial/none on Dec 9 (counter 1).
-    if (state.creds.accountSyncCounter) {
-      state.creds.accountSyncCounter = 0;
-      setKv('whatsapp:last_sweep', '0'); // also re-run the group sweep
-    }
+    // Do NOT reset accountSyncCounter here. Missed messages arrive through the
+    // offline queue (messages.upsert), not through history sync. Leaving the
+    // counter alone lets Baileys skip the 20s "awaiting history sync" hold on
+    // reconnect and flush the offline catch-up immediately; Baileys 7.2.0 also
+    // drains every offline batch (see the reconnect fix below).
     this.state = 'connecting';
     this.qr = null;
     this.qrIssued = false;
@@ -516,14 +509,13 @@ export class WhatsAppProvider implements Provider {
     this.livenessTimer = setInterval(() => {
       if (this.sock !== sock || this.state !== 'open') return;
       const idle = (osUptime() - this.lastDataMono) * 1000;
-      // 20 min, not 5: an evening lull of 6+ min with zero messages is normal
-      // (verified against the day before) and a false recycle is WORSE than a
-      // zombie — it was the direct cause of the contested-device 440 loops.
-      // Graduated: when a client is watching (someone has the app open) a
-      // quiet socket is suspicious after 3 min; when nobody is, wait 20 min
-      // so a genuinely quiet evening (~12 min between msgs at the quietest
-      // hour) never triggers a false recycle.
-      const threshold = clientCount() > 0 ? 3 * 60_000 : 20 * 60_000;
+      // A genuinely quiet hour has ~12 min between messages even with the app
+      // open — a 3-min threshold (tried Dec 18–24) recycled healthy sockets
+      // every ~4 min, which re-triggered connect/sweeps and turned the offline
+      // catch-up into waves. Baileys 7.2.0 fixed the real stall (it now drains
+      // all offline batches and acks <status>), so this is only a conservative
+      // last-resort safety net. Never shorter than a plausible quiet gap.
+      const threshold = 20 * 60_000;
       if (idle > threshold) {
         console.warn(`[whatsapp] zombie socket: no data events for ${Math.round(idle / 1000)}s awake while open (clients: ${clientCount()}) — recycling`);
         this.lastError = 'stale connection recycled (no data for a while)';
@@ -554,6 +546,18 @@ export class WhatsAppProvider implements Provider {
       markData();
       return void this.onHistory(p.messages, p.chats, p.contacts);
     });
+    // Offline catch-up visibility: Baileys logs this at info (suppressed by our
+    // warn-level logger), but the counts tell us whether a backlog drained in
+    // one pass or stalled. One line per connect.
+    const wsRaw = sock.ws as unknown as {
+      on: (event: string, cb: (node: { attrs?: Record<string, string> }) => void) => void;
+    };
+    wsRaw.on('CB:ib,,offline_preview', (node) =>
+      console.log('[whatsapp] offline catch-up starts:', JSON.stringify(node.attrs ?? {}))
+    );
+    wsRaw.on('CB:ib,,offline', (node) =>
+      console.log('[whatsapp] offline catch-up complete:', JSON.stringify(node.attrs ?? {}))
+    );
     // Disappearing-messages setting changes (toggled on/off in a chat).
     // undefined = update doesn't mention the setting (leave as-is);
     // null = explicitly turned off; number = duration in seconds.
