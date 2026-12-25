@@ -1296,6 +1296,15 @@ export function formatTime(ts: number): string {
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
+/** Full reaction content key — comparing only the count misses an emoji swap
+ *  by the same reactor (reaction set changes, length stays 1), which left the
+ *  bubble showing the old emoji after a reaction change. */
+function reactionKey(reactions: Message['reactions']): string {
+  return (reactions ?? [])
+    .map((r) => `${r.emoji}\u0000${r.from ?? ''}\u0000${r.fromName ?? ''}`)
+    .join('\u0001');
+}
+
 /** Shallow content comparison for Bubble memoization (ignores handler refs). */
 function bubbleEqual(
   a: { msg: Message; isGroup: boolean; canReact: boolean; canReply: boolean; provider: string; showProvider?: boolean; canTranslate?: boolean },
@@ -1314,7 +1323,7 @@ function bubbleEqual(
     m1.mediaPending === m2.mediaPending &&
     m1.sender === m2.sender &&
     m1.senderName === m2.senderName &&
-    (m1.reactions?.length ?? 0) === (m2.reactions?.length ?? 0) &&
+    reactionKey(m1.reactions) === reactionKey(m2.reactions) &&
     (m1.media?.length ?? 0) === (m2.media?.length ?? 0) &&
     m1.quotedId === m2.quotedId &&
     a.isGroup === b.isGroup &&
